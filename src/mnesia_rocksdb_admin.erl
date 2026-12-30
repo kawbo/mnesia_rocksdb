@@ -92,6 +92,7 @@
                             | {stop, reason(), st()}.
 
 -define(PT_KEY, {mnesia_rocksdb, meta}).
+-define(REF_KEY(Name), {mnesia_rocksdb, ref, Name}).
 
 -spec ensure_started() -> ok.
 ensure_started() ->
@@ -116,23 +117,24 @@ do_start() ->
             ok
     end.
 
+%% Each ref is a persistent term of its own: adding one neither copies the others nor
+%% triggers a gc. One map of them all would be rewritten for each table opened, and the
+%% copies of a node with thousands of tables fill the literal area faster than they are freed.
 put_pt(Name, Value) ->
-    Meta = meta(),
-    persistent_term:put(?PT_KEY, Meta#{Name => Value}).
+    persistent_term:put(?REF_KEY(Name), Value).
 
 put_pts_map(PTs) ->
-    Meta = maps:merge(meta(), PTs),
-    persistent_term:put(?PT_KEY, Meta).
+    maps:fold(fun(Name, Ref, ok) -> put_pt(Name, Ref) end, ok, PTs).
 
 erase_pt(Name) ->
-    Meta = meta(),
-    persistent_term:put(?PT_KEY, maps:remove(Name, Meta)).
+    _ = persistent_term:erase(?REF_KEY(Name)),
+    ok.
 
-%% Avoid multiple updates to persistent terms, since each will trigger
-%% a gc.
 erase_pt_list(Names) ->
-    Meta = meta(),
-    persistent_term:put(?PT_KEY, maps:without(Names, Meta)).
+    lists:foreach(fun erase_pt/1, Names).
+
+refs() ->
+    [{Name, Ref} || {?REF_KEY(Name), Ref} <- persistent_term:get()].
 
 check_application_defaults(Meta) ->
     Value = application:get_env(mnesia_rocksdb, mnesia_compatible_aborts, false),
@@ -167,7 +169,7 @@ prep_close(_, _) ->
     ok.
 
 get_pt(Name, Default) ->
-    maps:get(Name, meta(), Default).
+    persistent_term:get(?REF_KEY(Name), Default).
 
 set_and_cache_env(Key, Value) ->
     gen_server:call(?MODULE, {set_and_cache_env, Key, Value}).
@@ -333,8 +335,7 @@ init([]) ->
     {ok, recover_state(#st{})}.
 
 recover_state(St0) ->
-    Meta = maps:to_list(meta()),
-    {Admins, Tabs} = lists:partition(fun is_admin/1, Meta),
+    {Admins, Tabs} = lists:partition(fun is_admin/1, refs()),
     recover_tabs(Tabs, recover_admins(Admins, St0)).
 
 is_admin({{admin,_},_}) -> true;
@@ -1325,6 +1326,7 @@ do_prep_close(Name, Backend, St) ->
 
 close_all(#st{backends = Bs, standalone = Ts}) ->
     persistent_term:erase(?PT_KEY),
+    erase_pt_list([Name || {Name, _Ref} <- refs()]),
     maps:fold(fun close_backend/3, ok, Bs),
     maps:fold(fun close_standalone/3, ok, Ts).
 

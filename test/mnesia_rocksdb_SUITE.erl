@@ -14,6 +14,7 @@
                 , admin_db_opens_with_default_rocksdb_opts/1
         , direct_access_column_family_table/1
         , column_families_share_one_block_cache/1
+        , opening_a_table_leaves_the_refs_of_others_alone/1
 ]).
 
 -export([ log/2 ]).
@@ -106,7 +107,8 @@ groups() ->
                               , {group, alias_instances}]}
     , {options, [sequence], [ admin_db_opens_with_default_rocksdb_opts
                             , direct_access_column_family_table
-                            , column_families_share_one_block_cache ]}
+                            , column_families_share_one_block_cache
+                            , opening_a_table_leaves_the_refs_of_others_alone ]}
     , {alias_instances, [sequence], [ alias_db_opens_with_alias_rocksdb_opts
                                     , alias_tables_live_in_alias_db
                                     , fifo_options_apply_per_column_family
@@ -958,6 +960,22 @@ direct_access_column_family_table(_Config) ->
     ok = mrdb:insert(T, {T, 2, two}),
     [{T, 1, one}] = mnesia:dirty_read(T, 1),
     [{T, 2, two}] = mnesia:dirty_read(T, 2),
+    ok.
+
+%% Refs live in persistent terms. Rewriting those of all tables for each table opened fills
+%% the literal area (1 GB by default) when a node with thousands of tables starts. A ref that
+%% was not rewritten is still the very same term.
+opening_a_table_leaves_the_refs_of_others_alone(_Config) ->
+    {atomic, ok} = mnesia:create_table(first_opened, [{rdb, [node()]}, {attributes, [k, v]}]),
+    Before = mrdb:get_ref(first_opened),
+    {atomic, ok} = mnesia:create_table(opened_later, [{rdb, [node()]}, {attributes, [k, v]}]),
+    #{name := opened_later} = mrdb:get_ref(opened_later),
+    AfterOpen = erts_debug:same(Before, mrdb:get_ref(first_opened)),
+    {atomic, ok} = mnesia:delete_table(opened_later),
+    gone = mnesia_rocksdb_admin:get_ref(opened_later, gone),
+    AfterDelete = erts_debug:same(Before, mrdb:get_ref(first_opened)),
+    ct:log("same ref after another table was opened: ~p, and deleted: ~p", [AfterOpen, AfterDelete]),
+    {true, true} = {AfterOpen, AfterDelete},
     ok.
 
 %% block_cache_size names one cache for the whole node: every column family (and every
